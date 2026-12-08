@@ -660,36 +660,56 @@ function DbConversationListPage({ data }) {
   }, [data.listScrollTop, data.loading, data.pageNo, data.items]);
   const renderDbMessageText = value => value === null ? 'null' : String(value || '-');
   const queryReady = Boolean(String(filters.workflowId || '').trim() && filters.startTime && filters.endTime);
-  const renderMessageSummary = (values, record) => {
-    const messages = Array.isArray(values) ? values : [];
-    const summaryLines = messages
-      .map(renderDbMessageText)
-      .map(value => value.replace(/\s*[\r\n]+\s*/g, ' ').trim())
-      .filter(value => value && value !== '-');
-    const visibleLines = summaryLines.slice(0, 2);
-    return <span className="list-table-input db-message-summary">
-      {visibleLines.length ? visibleLines.map((line, index) => <span key={`${index}-${line}`} className="db-message-summary-line">{line}</span>) : <span className="db-message-summary-line">-</span>}
-      <span className="db-message-summary-footer"><span className="db-message-summary-count">共 {summaryLines.length} 条</span><Button className="db-message-summary-preview-button" type="link" size="small" onClick={() => emitListToolbar('open-db-conversation-preview', { workflowId: record.workflowId, conversationId: record.conversationId })}>查看</Button></span>
+  const renderMessageCountCell = (_, record) => {
+    const count = Number(record.userMessageCount ?? record.messageCount ?? 0);
+    return <span className="db-message-summary-footer">
+      <span className="db-message-summary-count">共 {count} 条</span>
+      <Button className="db-message-summary-preview-button" type="link" size="small" onClick={() => emitListToolbar('open-db-conversation-preview', { workflowId: record.workflowId, conversationId: record.conversationId })}>查看</Button>
     </span>;
   };
+  const renderConversationStatus = status => {
+    const normalized = String(status || '').trim().toUpperCase();
+    if (!normalized) return <Tag>-</Tag>;
+    if (normalized === 'RUNNING' || normalized === 'ACTIVE') return <Tag color="processing">活跃</Tag>;
+    if (normalized === 'SESSION_CLOSED') return <Tag>已关闭</Tag>;
+    if (normalized === 'COMPLETED') return <Tag color="green">已完成</Tag>;
+    if (normalized === 'FAILED') return <Tag color="red">失败</Tag>;
+    if (normalized === 'TIMED_OUT') return <Tag color="orange">已超时</Tag>;
+    return <Tag>{normalized}</Tag>;
+  };
   const columns = [
-    { title: '学员昵称', dataIndex: 'friendNick', width: 140, ellipsis: true, render: value => <Text className="list-table-input" ellipsis={{ tooltip: value || '-' }}>{value || '-'}</Text> },
-    { title: 'Conversation ID', dataIndex: 'conversationId', width: 240, ellipsis: true, render: value => <Text className="list-table-input" ellipsis={{ tooltip: value }}>{value}</Text> },
-    { title: '消息摘要', dataIndex: 'messageSummary', render: renderMessageSummary },
+    { title: '学员昵称', dataIndex: 'friendNick', width: 150, ellipsis: true, render: value => <Text className="list-table-input" ellipsis={{ tooltip: value || '-' }}>{value || '-'}</Text> },
+    {
+      title: 'Conversation ID',
+      dataIndex: 'conversationId',
+      width: 280,
+      ellipsis: true,
+      render: value => value
+        ? <Flex align="center" gap={4} style={{ minWidth: 0 }}>
+          <Text className="list-table-input" ellipsis={{ tooltip: value }} style={{ minWidth: 0, flex: 1 }}>{value}</Text>
+          <Tooltip title="复制 Conversation ID">
+            <Button type="link" size="small" shape="circle" icon={<CopyOutlined />} aria-label="复制 Conversation ID" onClick={event => { event.stopPropagation(); emitListToolbar('copy-conversation-id', { value }); }} />
+          </Tooltip>
+        </Flex>
+        : <Text type="secondary">-</Text>
+    },
+    { title: '消息', key: 'messageCount', width: 140, render: renderMessageCountCell },
     {
       title: '状态',
-      dataIndex: 'hasError',
+      dataIndex: 'status',
       width: 120,
       filters: [
-        { text: '全部状态', value: '' },
-        { text: '有错误节点', value: 'true' },
-        { text: '无错误节点', value: 'false' },
+        { text: '活跃', value: 'RUNNING' },
+        { text: '已关闭', value: 'SESSION_CLOSED' },
+        { text: '已完成', value: 'COMPLETED' },
+        { text: '失败', value: 'FAILED' },
+        { text: '已超时', value: 'TIMED_OUT' },
       ],
       filterMultiple: false,
-      filteredValue: filters.hasError ? [filters.hasError] : null,
-      render: (_, record) => record.hasError ? <Tooltip title={record.errorSummary}><Tag color="red">有错误</Tag></Tooltip> : <Tag color="green">正常</Tag>
+      filteredValue: filters.status ? [filters.status] : null,
+      render: value => renderConversationStatus(value)
     },
-    { title: '消息时间', dataIndex: 'lastMessageAt', width: 190, render: value => <Text>{value || '-'}</Text> },
+    { title: '最新消息时间', dataIndex: 'lastMessageAt', width: 190, render: value => <Text>{value || '-'}</Text> },
     { title: '操作', key: 'actions', width: 184, fixed: 'right', render: (_, record) => <Space size={0}><Button type="link" size="small" icon={<EyeOutlined />} onClick={() => emitListToolbar('open-db-conversation', { workflowId: record.workflowId, conversationId: record.conversationId, listScrollTop: tableAreaRef.current?.querySelector('.ant-table-body')?.scrollTop || 0 })}>查看详情</Button><Button type="link" size="small" onClick={() => emitListToolbar('open-db-conversation-variables', { workflowId: record.workflowId, conversationId: record.conversationId })}>查看变量</Button></Space> }
   ];
   const saveCurrentFilter = () => {
@@ -783,10 +803,10 @@ function DbConversationListPage({ data }) {
       </Space>
     </div>
     {!data.queried && !data.loading ? <div className="db-record-empty"><Text type="secondary">请设置筛选条件后点击查询</Text></div> : <div className="db-record-table-area" ref={tableAreaRef}><Table className="ant-list-table db-record-table" size="middle" rowKey="id" columns={columns} dataSource={data.items || []} loading={data.loading} tableLayout="fixed" scroll={{ y: tableScrollY, x: 1100 }} pagination={false} onChange={(_, tableFilters) => {
-      const rawVal = tableFilters?.hasError?.[0];
-      const nextHasError = (rawVal === 'true' || rawVal === 'false') ? rawVal : '';
-      if (nextHasError !== (filters.hasError || '')) {
-        emitListToolbarChange('db-has-error', nextHasError);
+      const rawVal = tableFilters?.status?.[0];
+      const nextStatus = typeof rawVal === 'string' ? rawVal.trim() : '';
+      if (nextStatus !== (filters.status || '')) {
+        emitListToolbarChange('db-status', nextStatus);
         if (data.queried) {
           emitListToolbar('query-db-conversations');
         }

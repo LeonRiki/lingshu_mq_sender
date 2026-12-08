@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
-  "version": "2.2.1",
+  "version": "2.2.2",
   "notes": [
-    "提升数据查询速度"
+    "提升会话记录列表查询速度"
   ],
   "files": [
     {
@@ -11,15 +11,15 @@
     },
     {
       "path": "server.js",
-      "sha256": "a4ddd4905f1e9fd4124b3818265ac3d76f72125faec88d3b8609944ecbc4579c"
+      "sha256": "1afc74eeace4e5bc2efda32e0481cf146a2fc50725135f419607a943a57ff5d9"
     },
     {
       "path": "version.json",
-      "sha256": "7423b723a37ceac81f525429016b5a6a29209ca9aadf1289233755693a0d787a"
+      "sha256": "cd50a6173be2d81eede1fa255dab099540787eda35df074bd1f68c845e1c2662"
     },
     {
       "path": "web/app.js",
-      "sha256": "6e4f01ce92d5e25dc8e41f1abf2c61bb1be4768f8d515ca8f9038bd4c60030c4"
+      "sha256": "aef4aa121a50acae5ff7d4a4d24770e375696b309759d98464ac924f6138d784"
     },
     {
       "path": "web/assets/github.png",
@@ -35,7 +35,7 @@
     },
     {
       "path": "web/detail-ui.js",
-      "sha256": "8f8a716bc284bf3df756f638cad0877433703f4be8cf253256cb1fc4125707b0"
+      "sha256": "88f8290c2a18e2a29cd39aaae8081a8f00d2ef9c574e627b331c14ad35a3731e"
     },
     {
       "path": "web/favicon.ico",

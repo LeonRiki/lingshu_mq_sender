@@ -93,6 +93,7 @@ const state = {
   dbFriendNick: '',
   dbKeyword: '',
   dbHasError: '',
+  dbStatus: '',
   dbStartTime: initialDbTimeRange[0],
   dbEndTime: initialDbTimeRange[1],
   dbAnalyticsWorkflowId: '',
@@ -804,11 +805,13 @@ function protocolPayload(c, input, inputList, attrs = {}) {
     if (key === 'input') payload.input = [...input];
     else if (key === 'inputList') payload.inputList = [...inputList];
     else if (key === 'tagList') payload.tagList = [...(c.message.tagList || [])];
+    else if (key === 'conversationType') payload.conversationType = 1;
     else payload[key] = key === 'lingxiAccount' ? (c.message[key] || 'mqSender') : (c.message[key] ?? '');
   });
   Object.entries(attrs).forEach(([key, value]) => {
     if (PROTOCOL_FIELDS.includes(key)) payload[key] = value;
   });
+  payload.conversationType = 1;
   return payload;
 }
 
@@ -1732,6 +1735,7 @@ function dbRecordPageData() {
       friendNick: state.dbFriendNick,
       keyword: state.dbKeyword,
       hasError: state.dbHasError,
+      status: state.dbStatus,
       startTime: state.dbStartTime,
       endTime: state.dbEndTime
     },
@@ -1948,7 +1952,8 @@ async function saveDbSavedFilter(name) {
         conversationId: state.dbConversationId,
         friendNick: state.dbFriendNick,
         keyword: state.dbKeyword,
-        hasError: state.dbHasError
+        hasError: state.dbHasError,
+        status: state.dbStatus
       }
     })
   });
@@ -1969,6 +1974,7 @@ function applyDbSavedFilter(filters, id) {
   state.dbFriendNick = filters?.friendNick || '';
   state.dbKeyword = filters?.keyword || '';
   state.dbHasError = filters?.hasError || '';
+  state.dbStatus = filters?.status || '';
   state.dbPageNo = 1;
   renderDbRecordsPage();
   queryDbConversations({ forceRefresh: true }).catch(showError);
@@ -1982,6 +1988,7 @@ function resetDbConversationFilters() {
   state.dbFriendNick = '';
   state.dbKeyword = '';
   state.dbHasError = '';
+  state.dbStatus = '';
   state.dbStartTime = startTime;
   state.dbEndTime = endTime;
   state.dbPageNo = 1;
@@ -2084,7 +2091,7 @@ async function queryDbConversations({ forceRefresh = false } = {}) {
     if (state.dbConversationId.trim()) params.set('conversationId', state.dbConversationId.trim());
     if (state.dbFriendNick.trim()) params.set('friendNick', state.dbFriendNick.trim());
     if (state.dbKeyword.trim()) params.set('keyword', state.dbKeyword.trim());
-    if (state.dbHasError) params.set('hasError', state.dbHasError);
+    if (state.dbStatus) params.set('status', state.dbStatus);
     if (state.dbStartTime) params.set('startTime', dbQueryDateBoundary(state.dbStartTime));
     if (state.dbEndTime) params.set('endTime', dbQueryDateBoundary(state.dbEndTime, true));
     appendDbConfigId(params);
@@ -2908,6 +2915,10 @@ function bindEvents() {
     }
     if (type === 'db-keyword') {
       state.dbKeyword = value || '';
+      renderDbRecordsPage();
+    }
+    if (type === 'db-status') {
+      state.dbStatus = value || '';
       renderDbRecordsPage();
     }
     if (type === 'db-has-error') {

@@ -1100,7 +1100,8 @@ function basePayload(c, session, agentId) {
     inputListMessageList: [],
     weworkAccountAlias: msg.weworkAccountAlias || cfg.defaultAlias,
     friendRemoteId: session.friendRemoteId,
-    lingxiAccount: String(msg.lingxiAccount || 'mqSender')
+    lingxiAccount: String(msg.lingxiAccount || 'mqSender'),
+    conversationType: 1
   };
 }
 
@@ -1153,6 +1154,7 @@ function buildSnapshots(c, options) {
     if (sessionMode === 'perMessage') applyAttributes(payload, group.messages[0]?.attributes);
     else applyAttributes(payload, unifiedAttrs);
     if (agentId) payload.agentId = agentId;
+    payload.conversationType = 1;
     applyIdentityLinks(payload, session);
     const delaySeconds = snapshots.length === 0 ? 0 : group.delaySeconds;
     latestMsgTime = snapshots.length === 0
@@ -1185,6 +1187,7 @@ function buildSnapshots(c, options) {
     payload.inputList = remapStudentHistory(c.message.inputList, c.message.friendRemoteId, session.friendRemoteId);
     applyAttributes(payload, unifiedAttrs);
     if (agentId) payload.agentId = agentId;
+    payload.conversationType = 1;
     applyIdentityLinks(payload, session);
     payload.requestId = sessionRequestId(session, 1);
     synchronizeProtocolMessageLists(payload, c.message.inputListMessageList);
@@ -2253,8 +2256,10 @@ function buildDbConversationRows({ conversations = [], messages = [], executions
     const group = groups.get(dbKey(workflowId, conversationId));
     if (!group) return;
     group.messages.push(message);
-    const timestamp = String(message.message_timestamp || message.messageTimestamp || '');
-    if (timestamp.localeCompare(group.lastMessageAt || '') > 0) group.lastMessageAt = timestamp;
+    if (String(message.role || '').toUpperCase() === 'USER') {
+      const timestamp = String(message.message_timestamp || message.messageTimestamp || '');
+      if (timestamp.localeCompare(group.lastMessageAt || '') > 0) group.lastMessageAt = timestamp;
+    }
   });
 
   const triggerToGroup = new Map();
@@ -2704,6 +2709,7 @@ function prepareDbConversationPayload({
     weworkAccountAlias: identity.weworkAccountAlias || loadConfig().defaultAlias,
     friendRemoteId: identity.friendRemoteId,
     lingxiAccount: identity.lingxiAccount || "mqSender",
+    conversationType: 1,
     conversation_id: identity.conversationId || conversationId,
     eventId: requestId,
     trigger_message_id: requestId,
@@ -2852,7 +2858,7 @@ async function listDbConversations(url) {
   const conversationId = String(url.searchParams.get('conversationId') || '').trim();
   const friendNick = String(url.searchParams.get('friendNick') || '').trim();
   const keyword = String(url.searchParams.get('keyword') || '').trim();
-  const hasError = String(url.searchParams.get('hasError') || '').trim();
+  const statusFilter = String(url.searchParams.get('status') || '').trim().toUpperCase();
   const startTime = dbDateParam(url.searchParams.get('startTime'));
   const endTime = dbDateParam(url.searchParams.get('endTime'), true);
   if (!startTime || !endTime) {
@@ -2886,7 +2892,7 @@ async function listDbConversations(url) {
     error.statusCode = 409;
     throw error;
   }
-  const cacheKey = JSON.stringify([config.id, fingerprint, workflowId, startTime, endExclusive, conversationId, friendNick, keyword, hasError]);
+  const cacheKey = JSON.stringify([config.id, fingerprint, workflowId, startTime, endExclusive, conversationId, friendNick, keyword, statusFilter]);
   const pageCacheKey = `${pageNo}:${pageSize}`;
   let cachedEntry = forceRefresh ? null : getDbConversationCandidateCache(cacheKey);
   if (cachedEntry && cachedEntry.pageItems.has(pageCacheKey)) {
@@ -2900,72 +2906,70 @@ async function listDbConversations(url) {
 
   return withDbClient(configId, async client => {
     if (!cachedEntry) {
-      const params = [workflowId, startTime, endExclusive];
-      const where = [];
-      let activeConversationIdClause = '';
-      if (conversationId) {
-        params.push(`%${conversationId}%`);
-        activeConversationIdClause = `AND m.conversation_id ILIKE $${params.length}`;
-        where.push(`candidate.conversation_id ILIKE $${params.length}`);
-      }
-      // 昵称优先读取触发器身份字段，新架构下触发器节点快照为空时回退读取 channel_messages.raw_data。
-      const nicknameJoin = friendNick ? `JOIN LATERAL (
-        SELECT nick.friend_nick
-        FROM (
-          SELECT m.event_id
-          FROM public.conversation_messages m
-          WHERE m.workflow_id = candidate.workflow_id
-            AND m.conversation_id = candidate.conversation_id
-            AND m.deleted_at IS NULL
-          ORDER BY m.message_timestamp DESC NULLS LAST, m.id DESC
-          OFFSET 0
-        ) recent
-        JOIN LATERAL (
+      // 仅查询当前所选时间范围内的学员消息，优先用 event_id 前缀排除 SCRM 实时事件，避免逐条回表解压 4GB channel_messages TOAST。
+      const buildCandidateQuery = ({ exactConversationId = false } = {}) => {
+        const params = [workflowId, startTime, endExclusive];
+        const where = [];
+        let activeConversationIdClause = '';
+        if (conversationId) {
+          if (exactConversationId) {
+            params.push(conversationId);
+            activeConversationIdClause = `AND m.conversation_id = $${params.length}`;
+          } else {
+            params.push(`%${conversationId}%`);
+            activeConversationIdClause = `AND m.conversation_id ILIKE $${params.length}`;
+          }
+        }
+        // 昵称筛选仅在填写时生效，且限定使用当前时间范围内的最新消息 event_id。
+        const nicknameJoin = friendNick ? `LEFT JOIN LATERAL (
           SELECT COALESCE(
-            (
-              SELECT COALESCE(NULLIF(BTRIM(e.outputs::jsonb ->> 'friendNick'), ''),
-                              NULLIF(BTRIM(e.inputs::jsonb ->> 'friendNick'), ''))
-              FROM public.workflow_node_executions e
-              WHERE e.workflow_id = candidate.workflow_id
-                AND e.event_id = (recent.event_id COLLATE "default")
-                AND e.deleted_at IS NULL
-                AND (e.node_type = 'lingxi_trigger' OR e.node_name = '灵犀触发器')
-                AND COALESCE(NULLIF(BTRIM(e.outputs::jsonb ->> 'friendNick'), ''),
-                             NULLIF(BTRIM(e.inputs::jsonb ->> 'friendNick'), '')) IS NOT NULL
-              ORDER BY e.id DESC
-              LIMIT 1
-            ),
             (
               SELECT NULLIF(BTRIM(cm.raw_data ->> 'friendNick'), '')
               FROM public.channel_messages cm
-              WHERE cm.event_id = (recent.event_id COLLATE "default")
+              WHERE cm.event_id = (candidate.latest_event_id COLLATE "default")
                 AND cm.deleted_at IS NULL
                 AND NULLIF(BTRIM(cm.raw_data ->> 'friendNick'), '') IS NOT NULL
               ORDER BY cm.id DESC
               LIMIT 1
+            ),
+            (
+              SELECT COALESCE(
+                NULLIF(BTRIM(e.outputs::jsonb ->> 'friendNick'), ''),
+                NULLIF(BTRIM(e.inputs::jsonb ->> 'friendNick'), '')
+              )
+              FROM public.workflow_node_executions e
+              WHERE e.event_id = (candidate.latest_event_id COLLATE "default")
+                AND e.workflow_id + 0 = candidate.workflow_id
+                AND e.deleted_at IS NULL
+                AND (e.node_type = 'lingxi_trigger' OR e.node_name = '灵犀触发器')
+                AND COALESCE(
+                  NULLIF(BTRIM(e.outputs::jsonb ->> 'friendNick'), ''),
+                  NULLIF(BTRIM(e.inputs::jsonb ->> 'friendNick'), '')
+                ) IS NOT NULL
+              ORDER BY e.id DESC
+              LIMIT 1
             )
           ) AS friend_nick
-        ) nick ON nick.friend_nick IS NOT NULL
-        LIMIT 1
-      ) nickname ON TRUE` : '';
-      if (friendNick) {
-        // 用户输入的 % 和 _ 按昵称字符处理，避免被解释为 SQL 通配符。
-        params.push(`%${friendNick.replace(/[\\%_]/g, '\\$&')}%`);
-        where.push(`nickname.friend_nick ILIKE $${params.length}`);
-      }
-      if (keyword) {
-        params.push(`%${keyword}%`);
-        where.push(`EXISTS (
-          SELECT 1 FROM public.conversation_messages m
-          WHERE m.workflow_id = candidate.workflow_id
-            AND m.conversation_id = candidate.conversation_id
-            AND m.deleted_at IS NULL
-            AND (
-              (
-                UPPER(COALESCE(m.role, '')) = 'USER'
-                AND (
-                  m.content ILIKE $${params.length}
-                  OR EXISTS (
+        ) nickname ON TRUE` : '';
+        if (friendNick) {
+          // 用户输入的 % 和 _ 按昵称字符处理，避免被解释为 SQL 通配符。
+          params.push(`%${friendNick.replace(/[\\%_]/g, '\\$&')}%`);
+          where.push(`nickname.friend_nick ILIKE $${params.length}`);
+        }
+        if (keyword) {
+          params.push(`%${keyword}%`);
+          // 关键词搜索仅检索当前所选时间范围内的消息内容。
+          where.push(`EXISTS (
+            SELECT 1 FROM public.conversation_messages m
+            WHERE m.workflow_id = candidate.workflow_id
+              AND m.conversation_id = candidate.conversation_id
+              AND m.deleted_at IS NULL
+              AND m.message_timestamp >= $2 AND m.message_timestamp < $3
+              AND (
+                m.content ILIKE $${params.length}
+                OR (
+                  m.role = 'USER'
+                  AND EXISTS (
                     SELECT 1
                     FROM public.channel_messages cm
                     WHERE cm.event_id = (m.event_id COLLATE "default")
@@ -2977,225 +2981,144 @@ async function listDbConversations(url) {
                   )
                 )
               )
-              OR (
-                UPPER(COALESCE(m.role, '')) = 'ASSISTANT'
-                AND EXISTS (
-                  SELECT 1
-                  FROM public.workflow_node_executions send
-                  WHERE send.workflow_id = m.workflow_id
-                    AND send.event_id = (m.event_id COLLATE "default")
-                    AND send.deleted_at IS NULL
-                    AND send.node_type = 'lingxi_send'
-                    AND send.inputs::text ILIKE '%actionType%'
-                    AND send.inputs::text ILIKE '%actionContent%'
-                    AND send.inputs::text ILIKE '%6%'
-                )
-                AND EXISTS (
-                  SELECT 1
-                  FROM public.workflow_node_executions e
-                  WHERE e.workflow_id = m.workflow_id
-                    AND e.event_id = (m.event_id COLLATE "default")
-                    AND e.deleted_at IS NULL
-                    AND (
-                      e.inputs::text ILIKE $${params.length}
-                      OR e.outputs::text ILIKE $${params.length}
-                    )
-                )
-              )
-              OR (
-                UPPER(COALESCE(m.role, '')) = 'ASSISTANT'
-                AND NOT EXISTS (
-                  SELECT 1
-                  FROM public.workflow_node_executions send
-                  WHERE send.workflow_id = m.workflow_id
-                    AND send.event_id = (m.event_id COLLATE "default")
-                    AND send.deleted_at IS NULL
-                    AND send.node_type = 'lingxi_send'
-                    AND send.inputs::text ILIKE '%actionType%'
-                    AND send.inputs::text ILIKE '%actionContent%'
-                    AND send.inputs::text ILIKE '%6%'
-                )
-                AND m.content ILIKE $${params.length}
-              )
-              OR (
-                UPPER(COALESCE(m.role, '')) NOT IN ('USER', 'ASSISTANT')
-                AND m.content ILIKE $${params.length}
-              )
-            )
-        )`);
+          )`);
+        }
+        if (statusFilter) {
+          params.push(statusFilter);
+          where.push(`UPPER(COALESCE(candidate.status, '')) = $${params.length}`);
+        }
+        const sql = `WITH active_conversations AS MATERIALIZED (
+            SELECT m.workflow_id,
+                   m.conversation_id,
+                   MAX(m.message_timestamp) AS window_last_user_at,
+                   COUNT(*)::int AS user_message_count,
+                   (ARRAY_AGG(m.event_id ORDER BY m.message_timestamp DESC NULLS LAST, m.id DESC))[1] AS latest_event_id
+            FROM public.conversation_messages m
+            WHERE m.workflow_id = $1
+              AND m.deleted_at IS NULL
+              AND m.role = 'USER'
+              AND m.message_timestamp >= $2 AND m.message_timestamp < $3
+              AND COALESCE(m.event_id, '') NOT LIKE 'SCRM_%'
+              ${activeConversationIdClause}
+            GROUP BY m.workflow_id, m.conversation_id
+          ), candidates AS MATERIALIZED (
+            SELECT active.workflow_id,
+                   active.conversation_id,
+                   wi.status,
+                   active.window_last_user_at AS last_message_at,
+                   active.user_message_count,
+                   active.latest_event_id
+            FROM active_conversations active
+            LEFT JOIN LATERAL (
+              SELECT i.status,
+                     i.deleted_at
+              FROM public.workflow_instance i
+              WHERE i.workflow_id = active.workflow_id
+                AND i.conversation_id = active.conversation_id
+                AND i.entry_type = 'MAIN'
+              ORDER BY i.id DESC
+              LIMIT 1
+            ) wi ON TRUE
+            WHERE wi.deleted_at IS NULL
+          ), filtered AS (
+            SELECT candidate.*${friendNick ? ', nickname.friend_nick' : ''}
+            FROM candidates candidate
+            ${nicknameJoin}
+            ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+          )
+          SELECT workflow_id,
+                 conversation_id,
+                 status,
+                 last_message_at,
+                 user_message_count,
+                 latest_event_id${friendNick ? ', friend_nick' : ''}
+          FROM filtered
+          ORDER BY last_message_at DESC NULLS LAST, workflow_id, conversation_id`;
+        return { sql, params };
+      };
+
+      let allCandidates = [];
+      if (conversationId && !conversationId.includes('%')) {
+        // 优先走 B-Tree 精确匹配（通常 < 100ms），无命中时再回退模糊匹配。
+        const exactQuery = buildCandidateQuery({ exactConversationId: true });
+        allCandidates = (await client.query(exactQuery.sql, exactQuery.params)).rows;
+        if (!allCandidates.length) {
+          const fuzzyQuery = buildCandidateQuery({ exactConversationId: false });
+          allCandidates = (await client.query(fuzzyQuery.sql, fuzzyQuery.params)).rows;
+        }
+      } else {
+        const query = buildCandidateQuery({ exactConversationId: false });
+        allCandidates = (await client.query(query.sql, query.params)).rows;
       }
-      if (hasError === 'true') {
-        where.push(`EXISTS (
-          SELECT 1
-          FROM public.conversation_messages m
-          JOIN public.workflow_node_executions e
-           ON e.workflow_id = m.workflow_id
-           AND e.event_id = (m.event_id COLLATE "default")
-           AND e.deleted_at IS NULL
-          WHERE m.workflow_id = candidate.workflow_id
-            AND m.conversation_id = candidate.conversation_id
-            AND m.deleted_at IS NULL
-            AND (
-              COALESCE(e.error_message, '') <> ''
-              OR COALESCE(e.error_class, '') <> ''
-              OR COALESCE(e.error_code, '') <> ''
-              OR UPPER(COALESCE(e.status, '')) NOT IN ('SUCCESS', 'COMPLETED')
-            )
-        )`);
-      } else if (hasError === 'false') {
-        where.push(`NOT EXISTS (
-          SELECT 1
-          FROM public.conversation_messages m
-          JOIN public.workflow_node_executions e
-           ON e.workflow_id = m.workflow_id
-           AND e.event_id = (m.event_id COLLATE "default")
-           AND e.deleted_at IS NULL
-          WHERE m.workflow_id = candidate.workflow_id
-            AND m.conversation_id = candidate.conversation_id
-            AND m.deleted_at IS NULL
-            AND (
-              COALESCE(e.error_message, '') <> ''
-              OR COALESCE(e.error_class, '') <> ''
-              OR COALESCE(e.error_code, '') <> ''
-              OR UPPER(COALESCE(e.status, '')) NOT IN ('SUCCESS', 'COMPLETED')
-            )
-        )`);
-      }
-      // 以学员消息确定候选会话；关联 workflow_instance 主运行实例读取状态与最新信号时间，排除明确软删除的会话。
-      // 最近消息时间仅用于排序，不再决定会话是否入选。
-      const conversationSql = `WITH active_conversations AS MATERIALIZED (
-          SELECT m.workflow_id,
-                 m.conversation_id,
-                 MAX(m.message_timestamp) AS window_last_user_at
-          FROM public.conversation_messages m
-          WHERE m.workflow_id = $1
-            AND m.deleted_at IS NULL
-            AND UPPER(COALESCE(m.role, '')) = 'USER'
-            AND m.message_timestamp >= $2 AND m.message_timestamp < $3
-            ${activeConversationIdClause}
-          GROUP BY m.workflow_id, m.conversation_id
-        ), candidates AS MATERIALIZED (
-          SELECT active.workflow_id,
-                 active.conversation_id,
-                 wi.status,
-                 COALESCE(
-                   GREATEST(active.window_last_user_at, wi.last_signal_at),
-                   active.window_last_user_at,
-                   wi.last_signal_at
-                 ) AS last_message_at
-          FROM active_conversations active
-          LEFT JOIN LATERAL (
-            SELECT i.status,
-                   i.last_signal_at,
-                   i.deleted_at
-            FROM public.workflow_instance i
-            WHERE i.workflow_id = active.workflow_id
-              AND i.conversation_id = active.conversation_id
-              AND i.entry_type = 'MAIN'
-            ORDER BY i.id DESC
-            LIMIT 1
-          ) wi ON TRUE
-          WHERE wi.deleted_at IS NULL
-        ), filtered AS (
-          SELECT candidate.*${friendNick ? ', nickname.friend_nick' : ''}
-          FROM candidates candidate
-          ${nicknameJoin}
-          ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
-        )
-        SELECT workflow_id,
-               conversation_id,
-               status,
-               last_message_at${friendNick ? ', friend_nick' : ''}
-        FROM filtered
-        ORDER BY last_message_at DESC NULLS LAST, workflow_id, conversation_id`;
-      const allCandidates = (await client.query(conversationSql, params)).rows;
       cachedEntry = setDbConversationCandidateCache(cacheKey, allCandidates);
     }
 
     const total = cachedEntry.allCandidates.length;
     const offset = (pageNo - 1) * pageSize;
     const conversations = cachedEntry.allCandidates.slice(offset, offset + pageSize);
-    const keys = conversations.map(item => [String(item.workflow_id), item.conversation_id]);
-    if (!keys.length) return { items: [], total, pageNo, pageSize };
-    const conversationIds = keys.map(([, id]) => id);
-    const messages = (await client.query(`
-      SELECT m.id,
-             m.workflow_id,
-             m.conversation_id,
-             m.role,
-             m.content,
-             m.content_type,
-             m.message_timestamp,
-             m.event_id,
-             m.event_id AS trigger_message_id,
-             NULLIF(BTRIM(cm.raw_data ->> 'friendNick'), '') AS channel_friend_nick
-      FROM public.conversation_messages m
-      LEFT JOIN LATERAL (
-        SELECT c.raw_data
-        FROM public.channel_messages c
-        WHERE c.event_id = (m.event_id COLLATE "default")
-          AND c.deleted_at IS NULL
-        ORDER BY c.id DESC
-        LIMIT 1
-      ) cm ON TRUE
-      WHERE m.workflow_id = $1
-        AND m.conversation_id = ANY($2::varchar[])
-        AND m.deleted_at IS NULL
-      ORDER BY m.message_timestamp ASC NULLS LAST, m.id ASC
-    `, [workflowId, conversationIds])).rows;
-    const triggerIds = [...new Set(messages.map(dbTriggerIdOf).filter(Boolean))];
-    const executions = triggerIds.length ? (await client.query(`
-      SELECT e.workflow_id,
-             e.event_id,
-             e.event_id AS trigger_message_id,
-             e.node_id,
-             e.node_type,
-             e.node_name,
-             CASE WHEN e.node_type = 'lingxi_trigger' OR e.node_name = '灵犀触发器'
-               THEN jsonb_build_object(
-                 'friendNick', e.inputs::jsonb -> 'friendNick',
-                 'input', e.inputs::jsonb -> 'input',
-                 'inputList', e.inputs::jsonb -> 'inputList',
-                 'inputMessageList', e.inputs::jsonb -> 'inputMessageList',
-                 'inputListMessageList', e.inputs::jsonb -> 'inputListMessageList'
-               )
-               ELSE NULL
-             END AS inputs,
-             CASE WHEN e.node_type = 'lingxi_trigger' OR e.node_name = '灵犀触发器'
-               THEN jsonb_build_object(
-                 'input', ${DB_TRIGGER_EFFECTIVE_OUTPUTS_SQL} -> 'input',
-                 'friendNick', ${DB_TRIGGER_EFFECTIVE_OUTPUTS_SQL} -> 'friendNick',
-                 'latestMsgTime', ${DB_TRIGGER_EFFECTIVE_OUTPUTS_SQL} -> 'latestMsgTime',
-                 'inputList', ${DB_TRIGGER_EFFECTIVE_OUTPUTS_SQL} -> 'inputList',
-                 'inputMessageList', ${DB_TRIGGER_EFFECTIVE_OUTPUTS_SQL} -> 'inputMessageList',
-                 'inputListMessageList', ${DB_TRIGGER_EFFECTIVE_OUTPUTS_SQL} -> 'inputListMessageList',
-                 'conversationType', ${DB_TRIGGER_EFFECTIVE_OUTPUTS_SQL} -> 'conversationType',
-                 'eventContent', ${DB_TRIGGER_EFFECTIVE_OUTPUTS_SQL} -> 'eventContent'
-               )
-               ELSE NULL
-             END AS outputs,
-             e.status,
-             e.error_message,
-             e.error_class,
-             e.error_code
-      FROM public.workflow_node_executions e
-      ${DB_TRIGGER_CHANNEL_FALLBACK_JOIN}
-      WHERE e.workflow_id = $1
-        AND e.event_id = ANY($2::varchar[])
-        AND e.deleted_at IS NULL
-        AND (
-          e.node_type = 'lingxi_trigger'
-          OR e.node_name = '灵犀触发器'
-          OR COALESCE(BTRIM(e.error_message), '') <> ''
-          OR COALESCE(BTRIM(e.error_class), '') <> ''
-          OR COALESCE(BTRIM(e.error_code), '') <> ''
-          OR (
-            COALESCE(BTRIM(e.status), '') <> ''
-            AND UPPER(BTRIM(e.status)) NOT IN ('SUCCESS', 'COMPLETED')
-          )
-        )
-    `, [workflowId, triggerIds])).rows : [];
-    const items = buildDbConversationRows({ conversations, messages, executions });
+    if (!conversations.length) return { items: [], total, pageNo, pageSize };
+
+    // 列表页仅按当前页（最多 20 条）的 latest_event_id 批量查学员昵称，不再拉取全量历史消息与 12GB 节点执行记录。
+    const nickByEventId = new Map();
+    if (!friendNick) {
+      const eventIds = [...new Set(conversations.map(item => String(item.latest_event_id || '')).filter(Boolean))];
+      if (eventIds.length) {
+        const nickRows = (await client.query(`
+          SELECT DISTINCT ON (c.event_id)
+                 c.event_id,
+                 NULLIF(BTRIM(c.raw_data ->> 'friendNick'), '') AS friend_nick
+          FROM public.channel_messages c
+          WHERE c.event_id = ANY($1::varchar[])
+            AND c.deleted_at IS NULL
+          ORDER BY c.event_id, c.id DESC
+        `, [eventIds])).rows;
+        nickRows.forEach(row => {
+          if (row.event_id && row.friend_nick) nickByEventId.set(String(row.event_id), String(row.friend_nick));
+        });
+        // 仅对极少数 channel_messages 中缺失昵称的 event_id 兜底查触发器节点（加 +0 规避 68 万行 BitmapAnd）。
+        const missingEventIds = eventIds.filter(id => !nickByEventId.has(id));
+        if (missingEventIds.length) {
+          const fallbackRows = (await client.query(`
+            SELECT DISTINCT ON (e.event_id)
+                   e.event_id,
+                   COALESCE(
+                     NULLIF(BTRIM(e.outputs::jsonb ->> 'friendNick'), ''),
+                     NULLIF(BTRIM(e.inputs::jsonb ->> 'friendNick'), '')
+                   ) AS friend_nick
+            FROM public.workflow_node_executions e
+            WHERE e.event_id = ANY($1::varchar[])
+              AND e.workflow_id + 0 = $2
+              AND e.deleted_at IS NULL
+              AND (e.node_type = 'lingxi_trigger' OR e.node_name = '灵犀触发器')
+            ORDER BY e.event_id, e.id DESC
+          `, [missingEventIds, workflowId])).rows;
+          fallbackRows.forEach(row => {
+            if (row.event_id && row.friend_nick) nickByEventId.set(String(row.event_id), String(row.friend_nick));
+          });
+        }
+      }
+    }
+
+    const items = conversations.map(item => {
+      const wfId = String(item.workflow_id ?? '');
+      const convId = String(item.conversation_id ?? '');
+      const latestEventId = String(item.latest_event_id || '');
+      const msgCount = Number(item.user_message_count || 0);
+      return {
+        id: `${wfId}:${convId}`,
+        workflowId: wfId,
+        conversationId: convId,
+        status: item.status || '',
+        lastMessageAt: formatDbDisplayDateTimeLoose(item.last_message_at),
+        messageCount: msgCount,
+        userMessageCount: msgCount,
+        assistantMessageCount: 0,
+        friendNick: item.friend_nick ?? (nickByEventId.get(latestEventId) || ''),
+        messageSummary: [],
+        hasError: false,
+        errorSummary: ''
+      };
+    });
     cachedEntry.pageItems.set(pageCacheKey, items);
     return {
       items,
@@ -5852,6 +5775,7 @@ function appendSnapshotFromRecord(record, message) {
   previousInput.forEach(value => history.push(`${friendRemoteId}:${String(value || '')}`));
   payload.input = [message];
   payload.inputList = history;
+  payload.conversationType = 1;
   payload.latestMsgTime = addSecondsToProtocolTime(previousPayload.latestMsgTime, 20);
   payload.requestId = randomRequestId(
     String(payload.weworkCorpId || 'ww'),

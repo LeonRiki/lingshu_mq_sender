@@ -196,7 +196,8 @@ function buildProtocol(caseData, config) {
       inputList: [...inputList],
       weworkAccountAlias: value('weworkAccountAlias', config?.defaultAlias || '汪洋老师'),
       friendRemoteId: shared.friendRemoteId,
-      lingxiAccount: value('lingxiAccount', 'mqSender')
+      lingxiAccount: value('lingxiAccount', 'mqSender'),
+      conversationType: 1
     };
     if (!aliasesByCorp.has(payload.weworkCorpId)) aliasesByCorp.set(payload.weworkCorpId, payload.weworkAccountAlias);
     payload.weworkAccountAlias = aliasesByCorp.get(payload.weworkCorpId);
